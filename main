@@ -1,0 +1,373 @@
+import os
+import numpy as np
+import pandas as pd
+import seaborn as sns
+import matplotlib.pyplot as plt
+import matplotlib.dates as mdates
+import matplotlib as mpl
+import matplotlib.font_manager as fm
+from matplotlib.font_manager import FontProperties
+
+CSV_PATH = "ods057.csv"
+DT_SECONDS = 10
+NP_SEED = 42
+np.random.seed(NP_SEED)
+
+FIG_1COL = (3.5, 2.5) 
+FIG_1COL_SQ = (3.5, 3.2) 
+FIG_2COL = (7.0, 3.0) 
+
+def setup_chinese_font():
+
+    candidates = [
+        "PingFang SC", 
+        "STHeiti",
+        "Heiti SC",
+        "Songti SC",
+        "Hiragino Sans GB",
+        "Arial Unicode MS",
+    ]
+
+    available = {f.name for f in fm.fontManager.ttflist}
+    chosen = next((name for name in candidates if name in available), None)
+
+    if chosen is None:
+        print("⚠ 未找到候选中文字体，使用默认 sans-serif。")
+        chosen = "sans-serif"
+    else:
+        print("✅ 使用中文字体：", chosen)
+
+    mpl.rcParams["font.family"] = "sans-serif"
+    mpl.rcParams["font.sans-serif"] = [chosen]
+    mpl.rcParams["axes.unicode_minus"] = False
+
+    return FontProperties(family=chosen)
+
+ch_font = setup_chinese_font()
+sns.set_theme(style="whitegrid", font_scale=0.9)
+
+def load_csv(csv_path: str) -> pd.DataFrame:
+    df = pd.read_csv(csv_path, sep=";")
+    print(">>> First rows:")
+    print(df.head())
+    print(">>> Columns:", df.columns.tolist())
+    return df
+
+
+def preprocess_df(
+    df_raw: pd.DataFrame,
+    time_col: str = "Datetime",
+    value_col: str = "Actual frequency",
+) -> pd.DataFrame:
+    if time_col not in df_raw.columns:
+        raise ValueError(f"Time column '{time_col}' not found")
+    if value_col not in df_raw.columns:
+        raise ValueError(f"Value column '{value_col}' not found")
+
+    df = df_raw[[time_col, value_col]].copy()
+    df[time_col] = pd.to_datetime(df[time_col], utc=True, errors="coerce")
+    df = df.dropna(subset=[time_col])
+    df = df.sort_values(time_col).drop_duplicates(time_col)
+    df = df.set_index(time_col)
+
+    df[value_col] = pd.to_numeric(df[value_col], errors="coerce")
+    df[value_col] = df[value_col].interpolate(method="time")
+
+    mu, sigma = df[value_col].mean(), df[value_col].std()
+    upper, lower = mu + 3 * sigma, mu - 3 * sigma
+    mask = (df[value_col] < lower) | (df[value_col] > upper)
+    df.loc[mask, value_col] = np.nan
+    df[value_col] = df[value_col].interpolate(method="time")
+
+    full_index = pd.date_range(df.index.min(), df.index.max(), freq=f"{DT_SECONDS}s")
+    df = df.reindex(full_index)
+
+    valid = ~df[value_col].isna()
+    gid = (~valid).cumsum()
+
+    segments = []
+    for _, sub in df[valid].groupby(gid[valid]):
+        hours = len(sub) * DT_SECONDS / 3600
+        segments.append((sub.index[0], sub.index[-1], hours))
+
+    if not segments:
+        raise ValueError("No valid continuous segment found")
+
+    segments.sort(key=lambda x: x[2], reverse=True)
+    start, end, hours = segments[0]
+    print(f"Selected longest segment: {start} → {end}, {hours:.2f} hours")
+
+    df_seg = df.loc[start:end].copy()
+    df_seg[value_col] = df_seg[value_col].interpolate()
+
+    return df_seg
+
+def descriptive_stats(x: np.ndarray):
+    mu = np.mean(x)
+    sigma = np.std(x, ddof=1)
+    if sigma == 0:
+        return mu, sigma, 0.0, -3.0
+    z = (x - mu) / sigma
+    skew = np.mean(z ** 3)
+    kurt = np.mean(z ** 4) - 3
+    return mu, sigma, skew, kurt
+
+
+def autocorrelation(x: np.ndarray, max_lag: int) -> np.ndarray:
+    N = len(x)
+    mu = x.mean()
+    var = np.var(x)
+    ac = np.zeros(max_lag + 1)
+    ac[0] = 1.0
+    for lag in range(1, max_lag + 1):
+        cov = np.sum((x[:-lag] - mu) * (x[lag:] - mu)) / (N - lag)
+        ac[lag] = cov / var
+    return ac
+
+
+def compute_psd(x: np.ndarray, dt: float):
+    x = x - np.mean(x)
+    N = len(x)
+    X = np.fft.rfft(x)
+    freqs = np.fft.rfftfreq(N, dt)
+    psd = np.abs(X) ** 2 / (N * dt)
+    return freqs, psd
+
+def discretize(
+    x: np.ndarray,
+    n_states: int = 8,
+    method: str = "uniform",
+):
+    x = np.asarray(x)
+    xmin, xmax = np.min(x), np.max(x)
+
+    if method == "uniform":
+        bins = np.linspace(xmin, xmax, n_states + 1)
+    else:  # quantile
+        qs = np.linspace(0, 1, n_states + 1)
+        bins = np.quantile(x, qs)
+
+    bins_unique = np.unique(bins)
+    if len(bins_unique) <= 2:
+        print("WARNING: Actual frequency range too small; using 1 state.")
+        states = np.zeros_like(x, dtype=int)
+        return states, np.array([xmin, xmax])
+
+    if len(bins_unique) - 1 < n_states:
+        print(f"WARNING: effective states reduced from {n_states} to {len(bins_unique) - 1}")
+        n_states = len(bins_unique) - 1
+        bins = bins_unique
+
+    states = np.digitize(x, bins[1:-1], right=False)
+    return states, bins
+
+
+def entropy_from_counts(cnt: np.ndarray) -> float:
+    cnt = np.array(cnt, dtype=float)
+    total = cnt.sum()
+    if total == 0:
+        return 0.0
+    p = cnt / total
+    p = p[p > 0]
+    return -np.sum(p * np.log2(p))
+
+
+def sliding_entropy(states: np.ndarray, n_states: int, win: int, step: int):
+    H, pos = [], []
+    N = len(states)
+    for start in range(0, N - win + 1, step):
+        w = states[start:start + win]
+        cnt = np.bincount(w, minlength=n_states)
+        H.append(entropy_from_counts(cnt))
+        pos.append(start + win // 2)
+    return np.array(H), np.array(pos)
+
+
+def mutual_information(states: np.ndarray, n_states: int):
+    N = len(states)
+    if N < 2:
+        raise ValueError("Not enough samples for mutual information")
+
+    joint = np.zeros((n_states, n_states), dtype=float)
+    for i, j in zip(states[:-1], states[1:]):
+        joint[i, j] += 1
+
+    total = joint.sum()
+    if total == 0:
+        raise ValueError("Joint counts are all zero")
+
+    joint /= total
+    p_i = joint.sum(axis=1)
+    p_j = joint.sum(axis=0)
+
+    H_next = entropy_from_counts(p_j * 1000.0)
+
+    H_cond = 0.0
+    for i in range(n_states):
+        for j in range(n_states):
+            pij = joint[i, j]
+            if pij > 0 and p_i[i] > 0:
+                H_cond -= pij * (np.log2(pij) - np.log2(p_i[i]))
+
+    I = H_next - H_cond
+    return joint, p_i, p_j, H_next, H_cond, I
+
+def transition_matrix(states: np.ndarray, n_states: int) -> np.ndarray:
+    T = np.zeros((n_states, n_states), dtype=float)
+    for i, j in zip(states[:-1], states[1:]):
+        T[i, j] += 1
+    row_sum = T.sum(axis=1, keepdims=True)
+    T = T / (row_sum + 1e-12)
+    T[np.isnan(T)] = 0.0
+    return T
+
+
+def stationary_dist(P: np.ndarray, tol: float = 1e-10, max_iter: int = 10000):
+    n = P.shape[0]
+    pi = np.ones(n) / n
+    for _ in range(max_iter):
+        pi_next = pi @ P
+        if np.linalg.norm(pi_next - pi, 1) < tol:
+            return pi_next
+        pi = pi_next
+    return pi
+
+
+def main():
+    if not os.path.exists(CSV_PATH):
+        raise FileNotFoundError(f"CSV file not found: {CSV_PATH}")
+
+    df_raw = load_csv(CSV_PATH)
+    df = preprocess_df(df_raw, value_col="Actual frequency")
+
+    x = df["Actual frequency"].values
+    N = len(x)
+    print(f"Samples = {N}, Hours = {N * DT_SECONDS / 3600:.2f}")
+    mu, sigma, skew, kurt = descriptive_stats(x)
+    print("===== Descriptive statistics (Actual frequency) =====")
+    print(f"Mean = {mu:.4f} Hz, Std = {sigma:.4f} Hz")
+    print(f"Skew = {skew:.4f}, Kurtosis = {kurt:.4f}")
+
+    max_lag = 200
+    acf = autocorrelation(x, max_lag)
+    freqs, psd = compute_psd(x, DT_SECONDS)
+    n_states = 8
+    states, bins = discretize(x, n_states=n_states, method="uniform")
+    print(f"Discretization done: n_states(effective) = {states.max() + 1}")
+    print("Bins:", bins)
+
+    win = int(3600 / DT_SECONDS)
+    step = win // 4 
+    Hs, pos = sliding_entropy(states, n_states, win, step)
+    times_entropy = df.index[pos]
+
+    P = transition_matrix(states, n_states)
+    pi = stationary_dist(P)
+
+    print("===== Markov chain =====")
+    print("Transition matrix P =\n", P)
+    print("Stationary distribution π =\n", pi)
+
+    try:
+        joint, p_i, p_j, H_next, H_cond, I = mutual_information(states, n_states)
+        print("===== Mutual information (Actual frequency states) =====")
+        print(f"H(X_(t+1))        = {H_next:.4f} bit")
+        print(f"H(X_(t+1) | X_t)  = {H_cond:.4f} bit")
+        print(f"I(X_t; X_(t+1))   = {I:.4f} bit")
+    except ValueError as e:
+        print("Mutual information computation skipped:", e)
+
+    t_num = mdates.date2num(df.index.to_pydatetime())
+    df_plot = pd.DataFrame({"time_num": t_num, "freq": x})
+
+    plt.figure(figsize=FIG_2COL)
+    ax = sns.kdeplot(
+        data=df_plot,
+        x="time_num",
+        y="freq",
+        cmap="mako",
+        fill=True,
+        bw_adjust=0.5,
+        thresh=0.05,
+    )
+    ax.xaxis_date()
+    ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+    ax.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d\n%H:%M"))
+    plt.title("实际频率的时间-密度图", fontproperties=ch_font)
+    plt.xlabel("时间", fontproperties=ch_font)
+    plt.ylabel("频率 (Hz)", fontproperties=ch_font)
+    plt.tight_layout()
+
+    # =============================
+    # 5b) 分布直方图（1 栏近正方）
+    # =============================
+    plt.figure(figsize=FIG_1COL_SQ)
+    sns.histplot(x, bins=50, kde=True, stat="density")
+    plt.title("实际频率的分布", fontproperties=ch_font)
+    plt.xlabel("频率 (Hz)", fontproperties=ch_font)
+    plt.ylabel("概率密度", fontproperties=ch_font)
+    plt.tight_layout()
+    lags_sec = np.arange(max_lag + 1) * DT_SECONDS
+    plt.figure(figsize=FIG_1COL)
+    sns.lineplot(x=lags_sec, y=acf)
+    plt.title("实际频率的自相关函数", fontproperties=ch_font)
+    plt.xlabel("滞后时间 (秒)", fontproperties=ch_font)
+    plt.ylabel("自相关系数", fontproperties=ch_font)
+    plt.tight_layout()
+
+    plt.figure(figsize=FIG_2COL)
+
+    plt.loglog(freqs[1:], psd[1:], alpha=0.25, label="原始 PSD")
+    psd_smooth = pd.Series(psd[1:]).rolling(50, center=True).median()
+    plt.loglog(freqs[1:], psd_smooth, linewidth=2, label="平滑 PSD")
+
+    for f in [1 / 3600, 1 / 60, 1 / 10]:
+        plt.axvline(f, linestyle="--", alpha=0.5)
+
+    plt.title("实际频率的功率谱密度", fontproperties=ch_font)
+    plt.xlabel("频率 (Hz)", fontproperties=ch_font)
+    plt.ylabel("功率谱密度", fontproperties=ch_font)
+    plt.legend(prop=ch_font)
+    plt.tight_layout()
+
+    Hs_smooth = pd.Series(Hs).rolling(96, center=True).mean()  # 96*10s ≈ 16 min
+    Hs_std = pd.Series(Hs).rolling(96, center=True).std()
+
+    plt.figure(figsize=FIG_2COL)
+    plt.fill_between(
+        times_entropy,
+        Hs_smooth - Hs_std,
+        Hs_smooth + Hs_std,
+        alpha=0.2,
+        label="±1 Std",
+    )
+    sns.lineplot(x=times_entropy, y=Hs_smooth, linewidth=2, label="平滑熵")
+
+    plt.title("实际频率状态的滑动熵", fontproperties=ch_font)
+    plt.xlabel("时间", fontproperties=ch_font)
+    plt.ylabel("熵 (bit)", fontproperties=ch_font)
+    plt.legend(prop=ch_font)
+    plt.xticks(rotation=0)
+    plt.tight_layout()
+    plt.figure(figsize=FIG_1COL_SQ)
+    ax = sns.heatmap(
+        P,
+        cmap="viridis",
+        cbar_kws={"label": "转移概率"},
+    )
+
+    ax.set_xlabel("下一状态", fontproperties=ch_font)
+    ax.set_ylabel("当前状态", fontproperties=ch_font)
+    ax.set_title("频率状态的马尔可夫转移矩阵", fontproperties=ch_font)
+
+    cbar = ax.collections[0].colorbar
+    cbar.set_label("转移概率", fontproperties=ch_font)
+    for t in cbar.ax.get_yticklabels():
+        t.set_fontproperties(ch_font)
+
+    plt.tight_layout()
+    plt.show()
+
+
+if __name__ == "__main__":
+    main()
